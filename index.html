@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Jauges OBD2</title>
+<style>
+:root{color-scheme:light;--bg:#e8ebee;--card:#fff;--ink:#14202b;--mut:#5d6b78;--acc:#c4470c;--line:#c5ced6}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0f1820;--card:#1a2631;--ink:#eef3f7;--mut:#9fb0bf;--acc:#ff8a3d;--line:#344655}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif;padding:env(safe-area-inset-top) 12px calc(12px + env(safe-area-inset-bottom))}
+header,nav{display:flex;gap:8px;align-items:center;margin:10px 0}
+#etat{flex:1;color:var(--mut);font-size:14px}
+button,select{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:9px 12px}
+nav button{flex:1}
+nav button.on,.pri{border-color:var(--acc);color:var(--acc);font-weight:700}
+#jauges{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.j{background:var(--card);border-radius:14px;padding:8px;text-align:center;min-width:0}
+.j select{width:100%;font-size:13px;padding:6px}
+svg{width:100%;display:block}
+path{fill:none;stroke-width:9;stroke-linecap:round}
+text{fill:var(--ink);text-anchor:middle;font-weight:700;font-variant-numeric:tabular-nums}
+.row{display:flex;justify-content:space-between;gap:10px;background:var(--card);padding:10px;border-radius:8px;margin:5px 0}
+.hide{display:none!important}
+p{color:var(--mut);font-size:14px}
+</style>
+</head>
+<body>
+<header><span id="etat">Non connecté</span><button id="lang">English</button><button id="demo">Démo</button><button id="con" class="pri">Connecter</button></header>
+<nav><button data-v="vj" class="on">Jauges</button><button data-v="vt">Capteurs</button><button data-v="vc">Codes</button></nav>
+<main>
+<section id="vj"><div id="jauges"></div></section>
+<section id="vt" class="hide"><div id="tous"><p>Connecte le scanner pour voir les capteurs de ton auto.</p></div></section>
+<section id="vc" class="hide">
+<button id="lire" class="pri">Lire les codes</button> <button id="eff">Effacer les codes</button>
+<div id="codes"></div>
+</section>
+</main>
+<script>
+const A=(d,i=0)=>d[i], AB=d=>d[0]*256+d[1], pct=d=>d[0]*100/255, temp=d=>d[0]-40, trim=d=>(d[0]-128)*100/128;
+// pid: [nom, unité, min, max, octets, formule, décimales]
+const P={
+'0C':['Régime moteur','tr/min',0,8000,2,d=>AB(d)/4],
+'0D':['Vitesse','km/h',0,220,1,A],
+'0E':['Avance à l’allumage','°',-20,60,1,d=>d[0]/2-64,1],
+'05':['Temp. liquide','°C',-40,140,1,temp],
+'04':['Charge moteur','%',0,100,1,pct],
+'11':['Papillon','%',0,100,1,pct],
+'0F':['Temp. admission','°C',-40,100,1,temp],
+'0B':['Pression admission','kPa',0,255,1,A],
+'10':['Débit d’air (MAF)','g/s',0,300,2,d=>AB(d)/100,1],
+'06':['Correction court terme 1','%',-30,30,1,trim,1],
+'07':['Correction long terme 1','%',-30,30,1,trim,1],
+'08':['Correction court terme 2','%',-30,30,1,trim,1],
+'09':['Correction long terme 2','%',-30,30,1,trim,1],
+'0A':['Pression carburant','kPa',0,765,1,d=>d[0]*3],
+'14':['Sonde O2 B1S1','V',0,1.3,2,d=>d[0]/200,2],
+'15':['Sonde O2 B1S2','V',0,1.3,2,d=>d[0]/200,2],
+'1F':['Temps depuis démarrage','s',0,7200,2,AB],
+'2F':['Niveau d’essence','%',0,100,1,pct],
+'33':['Pression atmosphérique','kPa',0,110,1,A],
+'3C':['Temp. catalyseur','°C',0,900,2,d=>AB(d)/10-40],
+'42':['Tension module','V',8,16,2,d=>AB(d)/1000,1],
+'43':['Charge absolue','%',0,100,2,d=>AB(d)*100/255],
+'44':['Lambda commandé','λ',0,2,2,d=>AB(d)/32768,2],
+'46':['Temp. extérieure','°C',-40,60,1,temp],
+'49':['Pédale d’accélérateur','%',0,100,1,pct],
+'5C':['Temp. huile','°C',-40,160,1,temp],
+'5E':['Consommation','L/h',0,60,2,d=>AB(d)/20,1]
+};
+const $=s=>document.querySelector(s);
+const UUIDS=[0xfff0,0xffe0,0x18f0,'e7810a71-73ae-499d-8c15-faa9aef0c3f2','49535343-fe7d-4ae5-8fa9-9fafd205e455'];
+let tx,buf='',done,file=Promise.resolve(),connecte=false,demo=false,supportes=null,can=true,vue='vj',session=0;
+let choix=['0C','0D','05','0E'];
+try{const s=JSON.parse(localStorage.getItem('jauges'));if(s&&s.length===4&&s.every(p=>P[p]))choix=s}catch(e){}
+const N={'0C':'Engine RPM','0D':'Speed','0E':'Ignition timing','05':'Coolant temp','04':'Engine load','11':'Throttle','0F':'Intake air temp','0B':'Intake pressure','10':'Air flow (MAF)','06':'Short fuel trim 1','07':'Long fuel trim 1','08':'Short fuel trim 2','09':'Long fuel trim 2','0A':'Fuel pressure','14':'O2 sensor B1S1','15':'O2 sensor B1S2','1F':'Run time','2F':'Fuel level','33':'Barometric pressure','3C':'Catalyst temp','42':'Module voltage','43':'Absolute load','44':'Commanded lambda','46':'Outside temp','49':'Accelerator pedal','5C':'Oil temp','5E':'Fuel rate'};
+const EN={'Non connecté':'Not connected','Démo':'Demo','Connecter':'Connect','Jauges':'Gauges','Capteurs':'Sensors','Codes':'Codes','Lire les codes':'Read codes','Effacer les codes':'Clear codes','Connecte le scanner pour voir les capteurs de ton auto.':'Connect the scanner to see your car’s sensors.','non connecté':'not connected','pas de réponse':'no response','Bluetooth non disponible: sur iPhone, ouvre la page avec Bluefy.':'Bluetooth unavailable: on iPhone, open this page in Bluefy.','Choisis ton scanner…':'Choose your scanner…','Déconnecté':'Disconnected','adaptateur non reconnu':'adapter not recognized','Initialisation (contact à ON)…':'Starting (ignition ON)…','l’auto ne répond pas, vérifie le contact':'the car isn’t responding, check the ignition','Connecté à ':'Connected to ','Échec: ':'Failed: ','Lecture: ':'Reading: ','Jauge ':'Gauge ','Démo (fausses données)':'Demo (fake data)','Connecte le scanner d’abord.':'Connect the scanner first.','Lecture…':'Reading…','Confirmés':'Confirmed','En attente':'Pending','Permanents':'Permanent','Aucun code reçu.':'No codes received.','Chercher':'Search','Lecture impossible: ':'Could not read: ','Toucher encore pour effacer':'Tap again to clear','Codes effacés.':'Codes cleared.','Refusé. Essaie contact ON, moteur arrêté.':'Refused. Try ignition ON, engine off.'};
+let langue='fr',dernier=['Non connecté',''];
+try{if(localStorage.getItem('langue')==='en')langue='en'}catch(e){}
+const tr=t=>langue==='en'&&EN[t]||t;
+const nom=p=>langue==='en'?N[p]:P[p][0];
+const etat=(t,x='')=>{dernier=[t,x];$('#etat').textContent=tr(t)+tr(x)};
+
+// Une seule commande à la fois; la réponse finit par ">"
+function cmd(c,ms=5000){
+  const r=file.then(async()=>{
+    if(!tx)throw Error('non connecté');
+    buf='';
+    let t;
+    const rep=new Promise((ok,ko)=>{done=ok;t=setTimeout(()=>ko(Error('pas de réponse')),ms)});
+    const octets=new TextEncoder().encode(c+'\r');
+    try{
+      if(tx.properties.writeWithoutResponse)await tx.writeValueWithoutResponse(octets);
+      else await tx.writeValue(octets);
+      return await rep;
+    }finally{clearTimeout(t)}
+  });
+  file=r.catch(()=>{});
+  return r;
+}
+const lignes=r=>r.toUpperCase().split(/[\r\n]+/).map(l=>l.replace(/[ >]/g,'')).filter(Boolean);
+const octets=h=>(h.match(/[0-9A-F]{2}/g)||[]).map(x=>parseInt(x,16));
+async function pid(p){
+  const l=lignes(await cmd('01'+p)).find(l=>l.includes('41'+p));
+  if(!l)return null;
+  return octets(l.slice(l.indexOf('41'+p)+4));
+}
+async function valeur(p){
+  if(demo){const[,,a,b]=P[p];return a+(b-a)*(0.35+0.15*Math.sin(Date.now()/1500+parseInt(p,16)))}
+  const d=await pid(p);
+  return d&&d.length>=P[p][4]?P[p][5](d):null;
+}
+const fmt=(p,v)=>v==null?'--':v.toFixed(P[p][6]||0);
+
+async function connecter(){
+  if(!navigator.bluetooth){etat('Bluetooth non disponible: sur iPhone, ouvre la page avec Bluefy.');return}
+  try{
+    etat('Choisis ton scanner…');
+    const dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:UUIDS});
+    dev.addEventListener('gattserverdisconnected',()=>{connecte=false;tx=null;session++;etat('Déconnecté')});
+    const gatt=await dev.gatt.connect();
+    let rx;tx=null;
+    for(const s of await gatt.getPrimaryServices()){
+      const cs=await s.getCharacteristics();
+      const n=cs.find(c=>c.properties.notify||c.properties.indicate);
+      const w=cs.find(c=>c.properties.write||c.properties.writeWithoutResponse);
+      if(n&&w){rx=n;tx=w;break}
+    }
+    if(!tx)throw Error('adaptateur non reconnu');
+    await rx.startNotifications();
+    rx.addEventListener('characteristicvaluechanged',e=>{
+      buf+=new TextDecoder().decode(e.target.value);
+      if(buf.includes('>')&&done){done(buf);done=null}
+    });
+    etat('Initialisation (contact à ON)…');
+    for(const c of ['ATZ','ATE0','ATL0','ATS0','ATH0','ATSP0'])await cmd(c);
+    supportes=new Set();
+    for(const base of ['00','20','40']){
+      const l=lignes(await cmd('01'+base,15000)).filter(l=>l.startsWith('41'+base));
+      if(!l.length)break;
+      l.forEach(x=>{const d=octets(x.slice(4));for(let i=0;i<32;i++)if(d[i>>3]&(128>>(i%8)))supportes.add((parseInt(base,16)+i+1).toString(16).toUpperCase().padStart(2,'0'))});
+    }
+    if(!supportes.size)throw Error('l’auto ne répond pas, vérifie le contact');
+    const proto=lignes(await cmd('ATDPN'))[0].replace('A','');
+    can=parseInt(proto,16)>=6;
+    demo=false;connecte=true;session++;
+    etat('Connecté à ',dev.name||'scanner');
+    construire();
+  }catch(e){tx=null;etat('Échec: ',e.message)}
+}
+
+const dispo=()=>Object.keys(P).filter(p=>!supportes||supportes.has(p));
+function construire(){
+  const g=$('#jauges');g.innerHTML='';
+  choix.forEach((p,i)=>{
+    const d=document.createElement('div');d.className='j';
+    const liste=dispo().includes(p)?dispo():[p,...dispo()];
+    d.innerHTML=`<select aria-label="${tr('Jauge ')}${i+1}">${liste.map(k=>`<option value="${k}" ${k===p?'selected':''}>${nom(k)}</option>`).join('')}</select>
+    <svg viewBox="0 0 120 112"><path stroke="var(--line)" d="M25 95A50 50 0 1 1 95 95"/><path class="arc" stroke="var(--acc)" pathLength="100" stroke-dasharray="0 200" d="M25 95A50 50 0 1 1 95 95"/><text x="60" y="68" font-size="24">--</text><text x="60" y="88" font-size="11">${P[p][1]}</text></svg>`;
+    d.querySelector('select').onchange=e=>{choix[i]=e.target.value;try{localStorage.setItem('jauges',JSON.stringify(choix))}catch(x){}construire()};
+    g.append(d);
+  });
+  $('#tous').innerHTML=!connecte&&!demo?'<p>'+tr('Connecte le scanner pour voir les capteurs de ton auto.')+'</p>':dispo().map(p=>`<div class="row"><span>${nom(p)}</span><b id="v${p}">--</b></div>`).join('');
+}
+
+async function boucle(){
+  while(true){
+    const s=session;
+    try{
+      if((connecte||demo)&&vue==='vj'){
+        const els=[...document.querySelectorAll('.j')];
+        for(let i=0;i<4;i++){
+          const p=choix[i],v=await valeur(p);
+          if(s!==session||!els[i].isConnected)break;
+          const[,,a,b]=P[p];
+          els[i].querySelector('text').textContent=fmt(p,v);
+          const f=v==null?0:Math.max(0,Math.min(100,(v-a)/(b-a)*100));
+          const arc=els[i].querySelector('.arc');
+          arc.style.display=f?'':'none';
+          arc.setAttribute('stroke-dasharray',f+' 200');
+        }
+      }else if((connecte||demo)&&vue==='vt'){
+        for(const p of dispo()){
+          const v=await valeur(p);
+          if(s!==session||vue!=='vt')break;
+          const e=$('#v'+p);if(e)e.textContent=fmt(p,v)+' '+P[p][1];
+        }
+      }
+    }catch(e){if(connecte)etat('Lecture: ',e.message)}
+    await new Promise(r=>setTimeout(r,demo?150:30));
+  }
+}
+
+function codesDe(rep,mode){
+  const msgs=[];let multi=null;
+  for(const l of lignes(rep)){
+    const m=l.match(/^([0-9A-F]):(.*)/);
+    if(m){if(m[1]==='0'||multi===null){multi=msgs.length;msgs.push('')}msgs[multi]+=m[2]}
+    else if(l.startsWith(mode))msgs.push(l);
+  }
+  const out=[];
+  for(const msg of msgs){
+    if(!msg.startsWith(mode))continue;
+    let d=octets(msg.slice(2));
+    if(can)d=d.slice(1,1+d[0]*2);
+    for(let i=0;i+1<d.length;i+=2){
+      if(!d[i]&&!d[i+1])continue;
+      out.push('PCBU'[d[i]>>6]+((d[i]>>4)&3)+(d[i]&15).toString(16).toUpperCase()+d[i+1].toString(16).toUpperCase().padStart(2,'0'));
+    }
+  }
+  return [...new Set(out)];
+}
+$('#lire').onclick=async()=>{
+  const z=$('#codes');
+  if(!connecte&&!demo){z.innerHTML='<p>'+tr('Connecte le scanner d’abord.')+'</p>';return}
+  z.innerHTML='<p>'+tr('Lecture…')+'</p>';
+  try{
+    let html='';
+    for(const[m,r,titre]of[['03','43','Confirmés'],['07','47','En attente'],['0A','4A','Permanents']]){
+      const c=demo?(m==='03'?['P0301','P0420']:[]):codesDe(await cmd(m,10000),r);
+      html+=`<h3>${tr(titre)}</h3>`+(c.length?c.map(x=>`<div class="row"><b>${x}</b><a style="color:var(--acc)" target="_blank" href="https://www.google.com/search?q=code+OBD2+${x}">${tr('Chercher')}</a></div>`).join(''):'<p>'+tr('Aucun code reçu.')+'</p>');
+    }
+    z.innerHTML=html;
+  }catch(e){z.innerHTML='<p>'+tr('Lecture impossible: ')+tr(e.message)+'</p>'}
+};
+let arme=0;
+$('#eff').onclick=async e=>{
+  const b=e.target;
+  if(!connecte)return;
+  if(Date.now()-arme>4000){arme=Date.now();b.textContent=tr('Toucher encore pour effacer');setTimeout(()=>b.textContent=tr('Effacer les codes'),4000);return}
+  arme=0;b.textContent=tr('Effacer les codes');
+  try{
+    const ok=lignes(await cmd('04',10000)).some(l=>l.startsWith('44'));
+    $('#codes').innerHTML=ok?'<p>'+tr('Codes effacés.')+'</p>':'<p>'+tr('Refusé. Essaie contact ON, moteur arrêté.')+'</p>';
+  }catch(x){$('#codes').innerHTML='<p>'+tr('Échec: ')+tr(x.message)+'</p>'}
+};
+$('#con').onclick=connecter;
+$('#demo').onclick=()=>{if(connecte)return;demo=!demo;session++;construire();etat(demo?'Démo (fausses données)':'Non connecté');$('#codes').innerHTML=''};
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
+  vue=b.dataset.v;
+  document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x===b));
+  ['vj','vt','vc'].forEach(v=>$('#'+v).classList.toggle('hide',v!==vue));
+});
+function appliquer(){
+  document.documentElement.lang=langue;
+  document.title=langue==='en'?'OBD2 Gauges':'Jauges OBD2';
+  $('#lang').textContent=langue==='en'?'Français':'English';
+  for(const[q,t]of[['#demo','Démo'],['#con','Connecter'],['[data-v=vj]','Jauges'],['[data-v=vt]','Capteurs'],['[data-v=vc]','Codes'],['#lire','Lire les codes'],['#eff','Effacer les codes']])$(q).textContent=tr(t);
+  etat(...dernier);
+  $('#codes').innerHTML='';
+  construire();
+}
+$('#lang').onclick=()=>{langue=langue==='fr'?'en':'fr';try{localStorage.setItem('langue',langue)}catch(e){}session++;appliquer()};
+appliquer();boucle();
+</script>
+</body>
+</html>
